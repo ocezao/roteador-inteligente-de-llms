@@ -17,8 +17,7 @@ from app.main import app
 from app.router import LLMRouter
 
 
-def test_cache_sub_12ms_latency(tmp_path):
-    print("\n⚡ [TEST] Benchmarking Embedded Cache Retrieval Latency...")
+def test_cache_exact_key_hit(tmp_path):
     db_file = str(tmp_path / "test_cache.db")
     cache = EmbeddedSemanticCache(db_path=db_file)
     messages = [{"role": "user", "content": "What is the capital of France?"}]
@@ -27,19 +26,14 @@ def test_cache_sub_12ms_latency(tmp_path):
     # First write
     cache.set(prompt_hash, "auto", {"answer": "Paris"}, latency_ms=120.0)
 
-    # Read and measure
-    start = time.perf_counter()
     result = cache.get(prompt_hash)
-    elapsed_ms = (time.perf_counter() - start) * 1000
-
     assert result is not None
-    data, _internal_ms = result
+    data, internal_ms = result
     assert data["answer"] == "Paris"
-    print(f"✔ Cache Hit Latency: {elapsed_ms:.3f} ms (Guaranteed < 12.000 ms)")
-    assert elapsed_ms < 12.0, f"Expected cache hit < 12ms, got {elapsed_ms}ms"
+    assert internal_ms >= 0 and cache.stats["hits"] == 1
+
 
 def test_router_failover_order():
-    print("⚡ [TEST] Verifying Provider Failover Order & Rate Limit Handling...")
     router = LLMRouter()
     initial_candidates = [p.name for p in router.get_candidate_providers()]
     assert initial_candidates[0] == "groq"
@@ -50,10 +44,8 @@ def test_router_failover_order():
 
     updated_candidates = [p.name for p in router.get_candidate_providers()]
     assert updated_candidates[0] == "gemini", "Should fallback to Gemini when Groq is rate-limited"
-    print("✔ Auto-failover successfully bypassed 429 rate-limited provider.")
 
 def test_api_chat_completions_endpoint(tmp_path, monkeypatch):
-    print("⚡ [TEST] Testing /v1/chat/completions endpoint...")
     import app.main as main_mod
     main_mod.cache = EmbeddedSemanticCache(db_path=str(tmp_path / "router_test_cache.db"))
     with TestClient(app) as client:
@@ -78,7 +70,6 @@ def test_api_chat_completions_endpoint(tmp_path, monkeypatch):
         data2 = resp2.json()
         assert data2["_router_metadata"]["cached"] is True
         lookup_ms = data2["_router_metadata"]["cache_lookup_latency_ms"]
-        print(f"✔ API Returned Cached Response in {lookup_ms} ms")
 
 def test_l2_sqlite_wal_cache_persistence_and_ttl(tmp_path):
     """Verify L2 SQLite persistence promotes back to fresh L1 and expires after TTL."""
@@ -99,7 +90,7 @@ def test_l2_sqlite_wal_cache_persistence_and_ttl(tmp_path):
     assert expired_reader.stats["evictions"] >= 1
 
 
-def test_waterfall_all_rate_limited_falls_back_to_earliest_expiry():
+def test_no_candidates_during_cooldown():
     """Verify router candidate ordering and candidate list contract across providers."""
     router = LLMRouter()
     assert [p.name for p in router.providers] == ["groq", "gemini", "nvidia", "deepseek", "openrouter"]

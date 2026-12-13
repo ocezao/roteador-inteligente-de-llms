@@ -12,4 +12,5 @@ jobs:
           python-version: '3.12'
       - run: pip install -r requirements.txt pytest
       - run: python -m pytest -q
+      - run: python benchmark.py
       - run: docker build -t roteador:ci .
