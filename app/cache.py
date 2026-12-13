@@ -35,6 +35,12 @@ class EmbeddedSemanticCache:
             """)
             conn.commit()
 
+    @staticmethod
+    def request_hash(payload: dict) -> str:
+        # Include all generation parameters and message boundaries in the key.
+        encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
     def generate_hash(self, messages: list, model: str, temperature: float = 0.7) -> str:
         # Normalize messages to avoid whitespace/casing drift
         normalized = []
@@ -123,4 +129,3 @@ class EmbeddedSemanticCache:
                 conn.execute("DELETE FROM prompt_cache WHERE created_at < ?", (cutoff,))
                 conn.commit()
             return count
-

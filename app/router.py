@@ -7,6 +7,10 @@ from typing import Any
 import httpx
 
 
+class ProvidersUnavailable(Exception):
+    """All configured providers failed or are cooling down."""
+
+
 class ProviderConfig:
     def __init__(
         self,
@@ -22,6 +26,20 @@ class ProviderConfig:
         self.default_model = default_model
         self.priority = priority
         self.rate_limited_until = 0.0
+        self.attempts = 0
+        self.successes = 0
+        self.total_ms = 0.0
+
+    def stats(self) -> dict:
+        return {
+            "name": self.name,
+            "priority": self.priority,
+            "available": bool(self.api_key) and self.is_available,
+            "attempts": self.attempts,
+            "successes": self.successes,
+            "mean_latency_ms": round(self.total_ms / self.attempts, 2) if self.attempts else None,
+            "success_rate": self.successes / self.attempts if self.attempts else None,
+        }
 
     @property
     def api_key(self) -> str:
@@ -89,11 +107,7 @@ class LLMRouter:
         self, payload: dict[str, Any], client: httpx.AsyncClient
     ) -> tuple[dict[str, Any], str, float]:
         candidates = self.get_candidate_providers()
-        if not candidates:
-            self.providers.sort(key=lambda p: p.rate_limited_until)
-            candidates = [self.providers[0]]
-
-        last_error: str | None = None
+        attempts = []
 
         for provider in candidates:
             if not provider.api_key:
@@ -117,47 +131,33 @@ class LLMRouter:
                     timeout=15.0,
                 )
 
-                if response.status_code in [429, 503]:
-                    provider.mark_rate_limited(cooldown_seconds=60)
-                    last_error = f"{provider.name} rate limited (HTTP {response.status_code})"
+                if response.status_code == 429 or response.status_code >= 500:
+                    retry = response.headers.get("Retry-After", "")
+                    delay = int(retry) if retry.isascii() and retry.isdigit() and len(retry) <= 6 else 60
+                    provider.mark_rate_limited(min(3600, max(1, delay)))
                     continue
 
                 if response.status_code == 200:
                     latency = (time.perf_counter() - start_t) * 1000
                     data = response.json()
+                    if not isinstance(data, dict) or not data.get("choices"):
+                        provider.mark_rate_limited(30)
+                        continue
+                    provider.successes += 1
                     data["_router_metadata"] = {
+                        "attempts": attempts,
                         "provider": provider.name,
                         "model": req_payload["model"],
                         "latency_ms": round(latency, 2),
                         "cached": False,
                     }
                     return data, provider.name, latency
-                last_error = f"{provider.name} error: {response.text[:120]}"
-            except (httpx.HTTPError, ValueError, RuntimeError) as exc:
-                provider.mark_rate_limited(cooldown_seconds=30)
-                last_error = f"{provider.name} exception: {exc}"
-                continue
+            except (httpx.HTTPError, ValueError, RuntimeError):
+                provider.mark_rate_limited(30)
+            finally:
+                elapsed = (time.perf_counter() - start_t) * 1000
+                provider.total_ms += elapsed
+                provider.attempts += 1
+                attempts.append({"provider": provider.name, "latency_ms": round(elapsed, 2)})
 
-        mock_response = {
-            "id": f"chatcmpl-sim-{int(time.time())}",
-            "object": "chat.completion",
-            "created": int(time.time()),
-            "model": "cloud-routing-dryrun",
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {
-                        "role": "assistant",
-                        "content": "No live provider keys active in env (set GROQ_API_KEY, GEMINI_API_KEY, or NVIDIA_API_KEY).",
-                    },
-                    "finish_reason": "stop",
-                }
-            ],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30},
-            "_router_metadata": {
-                "provider": "simulation-fallback",
-                "last_error": last_error,
-                "cached": False,
-            },
-        }
-        return mock_response, "simulation-fallback", 1.0
+        raise ProvidersUnavailable

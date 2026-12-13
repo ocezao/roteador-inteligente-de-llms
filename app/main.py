@@ -7,7 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .cache import EmbeddedSemanticCache
-from .router import LLMRouter
+from .router import LLMRouter, ProvidersUnavailable
 
 # Module-level state
 cache = EmbeddedSemanticCache(db_path=os.path.join(os.path.dirname(__file__), "..", "cache.db"))
@@ -26,8 +26,8 @@ async def lifespan(app: FastAPI):
     await http_client.aclose()
 
 app = FastAPI(
-    title="mast-llm-router",
-    description="Task-Aware Free-Tier & Local LLM Router with Sub-12ms Embedded Caching",
+    title="Roteador inteligente de LLMs",
+    description="Roteamento por prioridade com contingência e métricas por provedor",
     version="0.1.0",
     lifespan=lifespan
 )
@@ -37,13 +37,13 @@ def health_check():
     uptime_seconds = round(time.time() - _start_time, 1) if _start_time else 0
     return {
         "status": "healthy",
-        "service": "mast-llm-router",
+        "service": "roteador-inteligente-de-llms",
         "version": "0.1.0",
         "uptime_seconds": uptime_seconds,
         "total_requests": _request_count,
         "cache_stats": cache.stats,
         "providers": [
-            {"name": p.name, "available": p.is_available, "priority": p.priority}
+            p.stats()
             for p in router.providers
         ]
     }
@@ -80,12 +80,12 @@ async def chat_completions(request: Request):
     _request_count += 1
 
     payload = await request.json()
-    messages = payload.get("messages", [])
+    if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
+        return JSONResponse({"error": "Informe uma lista de mensagens."}, status_code=422)
+    if payload.get("stream"):
+        return JSONResponse({"error": "Streaming indisponível."}, status_code=422)
     model = payload.get("model", "auto")
-    temperature = payload.get("temperature", 0.7)
-
-    # 1. Check Sub-12ms Embedded Cache
-    prompt_hash = cache.generate_hash(messages, model, temperature)
+    prompt_hash = cache.request_hash(payload)
     cached_result = cache.get(prompt_hash)
 
     if cached_result:
@@ -95,12 +95,15 @@ async def chat_completions(request: Request):
         response_copy["_router_metadata"] = {
             "cached": True,
             "cache_lookup_latency_ms": round(lookup_latency_ms, 3),
-            "cost_saved_usd": 0.03
+            "provider": data.get("_router_metadata", {}).get("provider"),
         }
         return JSONResponse(content=response_copy)
 
     # 2. Cache Miss: Execute Router with Waterfall Failover
-    data, _provider, latency_ms = await router.execute_with_fallback(payload, http_client)
+    try:
+        data, _provider, latency_ms = await router.execute_with_fallback(payload, http_client)
+    except ProvidersUnavailable:
+        return JSONResponse({"error": "Nenhum provedor disponível."}, status_code=503)
 
     # 3. Store into Cache for future requests
     cache.set(prompt_hash, model, data, latency_ms)
