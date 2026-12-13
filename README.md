@@ -1,157 +1,67 @@
-# ⚡ mast-llm-router
+# Roteador inteligente de LLMs
 
-> **Zero-Infra OpenAI-Compatible Waterfall Gateway with L1/L2 Embedded Caching**  
-> Eliminate redundant API calls and survive provider `HTTP 429` rate limits automatically. Two-tier embedded cache (In-Memory LRU + SQLite WAL) with 5-provider failover (`Groq -> Gemini -> NVIDIA NIM -> DeepSeek -> OpenRouter`). Zero Redis. Zero Docker.
+API FastAPI para aplicações que precisam lidar com provedores indisponíveis, lentos ou sob limite de requisições. O cliente envia uma conversa em formato compatível com Chat Completions. O roteador tenta os provedores configurados em ordem de prioridade e guarda respostas bem-sucedidas em cache.
 
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-green.svg)](https://fastapi.tiangolo.com/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![CI](https://github.com/m4stanuj/mast-llm-router/actions/workflows/ci.yml/badge.svg)](https://github.com/m4stanuj/mast-llm-router/actions)
+## Arquitetura e decisões
 
-<div align="center">
-  <img src="assets/router-waterfall-demo.gif" alt="MAST LLM Router L1/L2 Cache & Waterfall Failover Flow" width="95%" />
-</div>
-
----
-
-## 💥 The Problem
-Building autonomous multi-agent loops drains budgets and triggers free-tier rate limits quickly:
-1. **Redundant Agent Loops:** Identical tool calls and repeated prompts hit upstream providers unnecessarily.
-2. **Brittle Cloud APIs:** Rate-limit responses (`HTTP 429`) mid-execution break naive single-provider clients.
-3. **Heavy Infrastructure Overhead:** Running Redis + Docker sidecars just for prompt caching adds operational weight for local workflows.
-
----
-
-## 🚀 The Solution: `mast-llm-router`
-`mast-llm-router` is a drop-in OpenAI-compatible FastAPI proxy (`http://127.0.0.1:8000/v1`) built for local developer setups and lightweight agent swarms.
-
----
-
-## 🏗️ Architecture
-
-<div align="center">
-  <img src="assets/router-architecture.svg" alt="MAST LLM Router Architecture" width="95%" />
-</div>
-
-```
-                    ┌──────────────────────┐
-                    │  Your App / Agent    │
-                    │  (OpenAI SDK)        │
-                    └──────────┬───────────┘
-                               │ POST /v1/chat/completions
-                    ┌──────────▼───────────┐
-                    │   mast-llm-router    │
-                    │   FastAPI Gateway    │
-                    ├──────────────────────┤
-                    │  ┌────────────────┐  │
-                    │  │  L1: In-Memory │──│── Hit? → Return (<1ms)
-                    │  │  LRU Cache     │  │
-                    │  └───────┬────────┘  │
-                    │  ┌───────▼────────┐  │
-                    │  │  L2: SQLite    │──│── Hit? → Return & Promote to L1
-                    │  │  WAL-Mode DB   │  │
-                    │  └───────┬────────┘  │
-                    │          │ Miss       │
-                    │  ┌───────▼────────┐  │
-                    │  │  Waterfall     │  │
-                    │  │  Failover      │  │
-                    │  └───────┬────────┘  │
-                    └──────────┼───────────┘
-      ┌───────────┬────────────┼────────────┬────────────┐
-      ▼           ▼            ▼            ▼            ▼
-  ┌───────┐  ┌─────────┐  ┌──────────┐ ┌──────────┐ ┌───────────┐
-  │ Groq  │  │ Gemini  │  │NVIDIA NIM│ │ DeepSeek │ │OpenRouter │
-  │ (P1)  │  │  (P2)   │  │   (P3)   │ │   (P4)   │ │   (P5)    │
-  └───────┘  └─────────┘  └──────────┘ └──────────┘ └───────────┘
+```mermaid
+flowchart LR
+    A[Cliente] --> B[FastAPI]
+    B --> C{Cache em memória ou SQLite}
+    C -->|Acerto| D[Resposta]
+    C -->|Falta| E[Seleção por prioridade]
+    E --> F[HTTPX]
+    F -->|Sucesso| G[Registrar métricas e armazenar]
+    G --> D
+    F -->|Falha| H{Outro provedor disponível?}
+    H -->|Sim| E
+    H -->|Não| I[HTTP 503]
 ```
 
----
+- `app/router.py` tenta Groq, Gemini, NVIDIA, DeepSeek e OpenRouter, nessa ordem. Com `model=auto`, cada um usa o modelo padrão configurado no código.
+- O cache L1 usa memória e o L2 usa SQLite em modo WAL. A chave SHA-256 abrange o JSON completo, com ordenação estável das chaves. Parâmetros de geração diferentes passam a produzir entradas distintas.
+- Esta adaptação registra por provedor tentativas, sucessos, taxa de sucesso e latência média em milissegundos. A média inclui tentativas com falha. A consulta `GET /health` distingue provedores com chave e fora de espera. Estatísticas reiniciam com o processo.
+- Em HTTP 429 e 5xx, o roteador usa `Retry-After` em segundos, limitado a uma hora, com padrão de 60 segundos. Falhas de transporte e respostas sem escolhas válidas dão lugar à próxima opção. Se as tentativas se esgotarem, a API devolve 503 e mantém o cache livre de respostas simuladas.
 
-## ✨ Features
+## Executar
 
-| Feature | Description |
-|:---|:---|
-| ⚡ **Two-Tier Cache** | Normalized SHA-256 lookup across In-Memory L1 LRU and persistent SQLite WAL (L2). |
-| 🔄 **5-Provider Waterfall** | `Groq -> Gemini -> NVIDIA NIM -> DeepSeek -> OpenRouter` with 60s 429 cooldown tracking. |
-| ⏰ **TTL Expiration** | Configurable expiry (default 1 hour) evicts stale entries automatically. |
-| 📊 **Monitoring** | `/health` (uptime, request count, provider status), `/v1/models`, and `/v1/cache/stats`. |
-| 🌱 **Auto `.env` Loading** | Reads `GROQ_API_KEY`, `GEMINI_API_KEY`, `NVIDIA_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`. |
-| 🛡️ **OpenAI Compatible** | Drop-in replacement — point `base_url` to `http://127.0.0.1:8000/v1`. |
+Com Python 3.12 em um terminal POSIX, a partir de uma pasta vazia:
 
----
-
-## 📊 Sample Test Verification Output
-
-```text
-pytest tests/test_router.py -v
-✔ Embedded L1/L2 cache latency & TTL expiry verified
-✔ Priority-ordered 429 cooldown failover verified (Groq -> Gemini -> NVIDIA NIM -> DeepSeek -> OpenRouter)
-✔ /v1/chat/completions, /health, /v1/models & /v1/cache/stats verified locally
-```
-
----
-
-## 🛠️ Quickstart
-
-### 1. Installation
-```bash
-git clone https://github.com/m4stanuj/mast-llm-router.git
-cd mast-llm-router
-pip install -r requirements.txt
-```
-
-### 2. Configure Environment (Optional)
-Create a `.env` file:
-```env
-GROQ_API_KEY=gsk_...
-GEMINI_API_KEY=AIza...
-NVIDIA_API_KEY=nvapi-...
-DEEPSEEK_API_KEY=sk-...
-OPENROUTER_API_KEY=sk-or-...
-```
-
-### 3. Start the Router
-```bash
+```sh
+git clone https://github.com/ocezao/roteador-inteligente-de-llms.git
+cd roteador-inteligente-de-llms
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt pytest
+cp .env.example .env
+python -m pytest -q
 python run.py
-# Server runs on http://127.0.0.1:8000
 ```
 
-### 4. Point Your Code to the Router
-In any OpenAI-compatible SDK (Python, TypeScript, LangChain, Cursor):
-```python
-from openai import OpenAI
+Preencha apenas as chaves dos provedores autorizados em `.env`. As opções são `GROQ_API_KEY`, `GEMINI_API_KEY`, `NVIDIA_API_KEY`, `DEEPSEEK_API_KEY` e `OPENROUTER_API_KEY`. Sem chaves, a rota de geração retorna 503 em uma consulta fora do cache. Para usar o contêiner, execute `docker compose up --build` no lugar do processo local.
 
-client = OpenAI(
-    base_url="http://127.0.0.1:8000/v1",
-    api_key="anything"
-)
+## Exemplo de uso
 
-response = client.chat.completions.create(
-    model="auto",
-    messages=[{"role": "user", "content": "Analyze this code snippet..."}]
-)
-print(response.choices[0].message.content)
+```sh
+curl -s http://127.0.0.1:8000/health
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"Quanto é 2 + 2?"}]}'
+curl -s http://127.0.0.1:8000/v1/cache/stats
 ```
 
----
+Em uma resposta nova, `_router_metadata.attempts` registra a ordem e a duração das tentativas. Ao repetir a requisição dentro do TTL padrão de uma hora, consulte `cached` e `cache_lookup_latency_ms`. A comparação é operacional. A API não calcula preços ou economias estimadas.
 
-## 📡 API Reference
+## Validação e limites
 
-| Endpoint | Method | Description |
-|:---|:---|:---|
-| `/v1/chat/completions` | POST | OpenAI-compatible chat completion with auto-routing |
-| `/v1/models` | GET | List available models across all providers |
-| `/v1/cache/stats` | GET | Cache hit rate, evictions, L1 size, TTL config |
-| `/health` | GET | Service health, uptime, request count, provider status |
+Passaram 11 testes com pytest e a compilação dos módulos Python. A suíte usa HTTP simulado e SQLite temporário para testar 429, 502, timeout, resposta inválida, indisponibilidade total, separação de parâmetros, persistência e expiração. As chamadas comerciais e a execução local do Docker ficaram fora desse teste.
 
----
+Use em ambiente individual de confiança. A API local não autentica usuários. O SQLite armazena respostas em texto e compartilha o cache entre chamadas do processo. O fallback pode transmitir a conversa a vários operadores, com modelos, preços e políticas distintas. A rota aceita respostas sem streaming e a seleção segue prioridade fixa.
 
-## 🤝 Contributing
+## Origem, licença e manutenção
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and guidelines.
+Adaptação independente de [m4stanuj/mast-llm-router](https://github.com/m4stanuj/mast-llm-router), a partir do [commit 90b85e0](https://github.com/m4stanuj/mast-llm-router/commit/90b85e0c7121a430f56a74b2f1ac546b79010332). O histórico da branch de origem e o aviso de copyright de Mast Anuj (m4stanuj) estão preservados. Distribuição sob a [licença MIT](LICENSE). Ao redistribuir cópias ou partes substanciais, inclua o aviso de copyright e o texto da licença.
 
----
+**Mantenedor da adaptação** — Cesar Augusto Machado · [GitHub](https://github.com/ocezao) · [LinkedIn](https://www.linkedin.com/in/cesarmachadoia/)
 
-## 👤 Author & License
-Developed by **Anuj ([@m4stanuj](https://github.com/m4stanuj))**  
-Licensed under the **MIT License**.
+Desenvolvimento assistido por IA. As mudanças desta versão estão descritas acima e registradas nos commits posteriores à base original.
