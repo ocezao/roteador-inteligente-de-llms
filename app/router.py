@@ -7,6 +7,29 @@ from typing import Any
 import httpx
 
 
+def usable_choices(data: Any) -> bool:
+    """Accept chat messages with text, a refusal, or a structured tool call."""
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or not choices:
+        return False
+    for choice in choices:
+        message = choice.get("message") if isinstance(choice, dict) else None
+        if not isinstance(message, dict):
+            return False
+        if any(isinstance(message.get(k), str) and message[k].strip() for k in ("content", "refusal")):
+            continue
+        calls = message.get("tool_calls")
+        if not isinstance(calls, list) or not calls:
+            return False
+        for call in calls:
+            func = call.get("function") if isinstance(call, dict) else None
+            if not isinstance(func, dict) or not isinstance(func.get("name"), str) or not func["name"].strip():
+                return False
+            if not isinstance(func.get("arguments"), str):
+                return False
+    return True
+
+
 class ProvidersUnavailable(Exception):
     """All configured providers failed or are cooling down."""
 
@@ -140,7 +163,7 @@ class LLMRouter:
                 if response.status_code == 200:
                     latency = (time.perf_counter() - start_t) * 1000
                     data = response.json()
-                    if not isinstance(data, dict) or not data.get("choices"):
+                    if not usable_choices(data):
                         provider.mark_rate_limited(30)
                         continue
                     provider.successes += 1

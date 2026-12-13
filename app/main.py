@@ -79,7 +79,10 @@ async def chat_completions(request: Request):
     global _request_count
     _request_count += 1
 
-    payload = await request.json()
+    try:
+        payload = await request.json()
+    except ValueError:
+        return JSONResponse({"error": "JSON inválido."}, status_code=400)
     if not isinstance(payload, dict) or not isinstance(payload.get("messages"), list):
         return JSONResponse({"error": "Informe uma lista de mensagens."}, status_code=422)
     if payload.get("stream"):

@@ -56,3 +56,33 @@ def test_unavailable_is_never_cached(client, monkeypatch):
     assert client.post(endpoint, json=payload).status_code == 503
     assert main.cache.stats["hits"] == 0 and not main.cache.l1_cache
     assert main.router.providers[0].attempts == 0
+
+
+@pytest.mark.parametrize("choices", ["ok", [None], [{}], [{"message": {"content": " "}}],
+                                    [{"message": {"tool_calls": [None]}}]])
+def test_malformed_success_is_not_cached(client, monkeypatch, choices):
+    monkeypatch.setenv("GROQ_API_KEY", "test")
+
+    async def post(url, **kwargs):
+        return httpx.Response(200, json={"choices": choices})
+
+    monkeypatch.setattr(main.http_client, "post", post)
+    assert client.post(endpoint, json=payload).status_code == 503
+    assert main.router.providers[0].successes == 0
+    assert not main.cache.l1_cache
+
+
+def test_tool_call_without_text_is_valid(client, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test")
+    message = {"content": None, "tool_calls": [{"function": {"name": "horario", "arguments": "{}"}}]}
+
+    async def post(url, **kwargs):
+        return httpx.Response(200, json={"choices": [{"message": message}]})
+
+    monkeypatch.setattr(main.http_client, "post", post)
+    assert client.post(endpoint, json=payload).json()["choices"][0]["message"] == message
+
+
+def test_invalid_json_never_reaches_provider(client):
+    assert client.post(endpoint, content=b"{").status_code == 400
+    assert not any(p.attempts for p in main.router.providers)
