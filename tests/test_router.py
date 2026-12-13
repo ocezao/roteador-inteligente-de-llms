@@ -2,6 +2,8 @@ import os
 import sys
 import time
 
+import httpx
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
@@ -50,11 +52,15 @@ def test_router_failover_order():
     assert updated_candidates[0] == "gemini", "Should fallback to Gemini when Groq is rate-limited"
     print("✔ Auto-failover successfully bypassed 429 rate-limited provider.")
 
-def test_api_chat_completions_endpoint(tmp_path):
+def test_api_chat_completions_endpoint(tmp_path, monkeypatch):
     print("⚡ [TEST] Testing /v1/chat/completions endpoint...")
     import app.main as main_mod
     main_mod.cache = EmbeddedSemanticCache(db_path=str(tmp_path / "router_test_cache.db"))
     with TestClient(app) as client:
+        monkeypatch.setenv("GROQ_API_KEY", "local-test")
+        async def reply(*args, **kwargs):
+            return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+        monkeypatch.setattr(main_mod.http_client, "post", reply)
         # 1. Cold request
         resp1 = client.post("/v1/chat/completions", json={
             "messages": [{"role": "user", "content": f"Ping test {time.time()}"}],
@@ -72,7 +78,7 @@ def test_api_chat_completions_endpoint(tmp_path):
         data2 = resp2.json()
         assert data2["_router_metadata"]["cached"] is True
         lookup_ms = data2["_router_metadata"]["cache_lookup_latency_ms"]
-        print(f"✔ API Returned Cached Response in {lookup_ms} ms with $0.03 cost saved!")
+        print(f"✔ API Returned Cached Response in {lookup_ms} ms")
 
 def test_l2_sqlite_wal_cache_persistence_and_ttl(tmp_path):
     """Verify L2 SQLite persistence promotes back to fresh L1 and expires after TTL."""
@@ -123,15 +129,3 @@ def test_health_models_and_cache_stats_endpoints(tmp_path):
         stats = client.get("/v1/cache/stats")
         assert stats.status_code == 200
         assert "hit_rate_percent" in stats.json()
-
-
-if __name__ == "__main__":
-    from tempfile import TemporaryDirectory
-
-    with TemporaryDirectory() as tmpdir:
-        from pathlib import Path
-
-        test_cache_sub_12ms_latency(Path(tmpdir))
-        test_router_failover_order()
-        test_api_chat_completions_endpoint(Path(tmpdir))
-    print("\n🎉 ALL MAST-LLM-ROUTER TESTS PASSED PERFECTLY!\n")
